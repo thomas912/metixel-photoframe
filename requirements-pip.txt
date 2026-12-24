@@ -16,4 +16,8 @@ paho-mqtt>=1.6
 requests>=2.31
 pysdl2>=0.9
 python-vlc>=3.0
+# Embedded (in-scene) video player — python-mpv, the bindings for libmpv's
+# render API (libmpv2 in requirements-system.txt).  Pure Python; without
+# libmpv the frontend falls back to the VLC subprocess player.
+mpv>=1.0
 cec>=0.2.8

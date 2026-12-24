@@ -87,6 +87,7 @@ module = [
     "pi3d",
     "pi3d.*",
     "evdev",
+    "mpv",
 ]
 ignore_missing_imports = true
 

@@ -688,6 +688,46 @@ GPU memory on Pi 2/3
     ``gpu_mem`` entirely, so a single value keeps the base image portable.
 ```
 
+### Embedded (In-Scene) Video — libmpv
+
+When libmpv is installed (`video.player_backend` = `auto` or `mpv`), videos
+are drawn **inside the frontend's own GL context** instead of in VLC's
+window.  The `EmbeddedVideoPlayer` port (`shared/ports.py`) is implemented
+by `LibMpvVideoPlayer` (`shared/adapters.py`, libmpv render API) and created
+by the engine through an injected factory on the first video, then reused.
+
+```
+① First frame already in the active slot (normal preload → advance flow)
+② Last frame preloaded and verified on the GPU (same as the VLC path)
+③ player.load(path) — the still frame stays up while mpv decodes
+④ WAITING → PLAYING once mpv has a real frame (update flag + playback position)
+   Each frame: still drawn, then DisplayBackend.draw_embedded_video(player)
+⑤ SWAP at 50 %: last frame moved into the active slot under the video
+⑥ End of file → stop drawing video → identical still → normal crossfade out
+```
+
+* Rotation needs nothing special: cage applies the output transform to the
+  whole surface, video included — hence no 90°/270° restriction.
+* `Pi3dBackend.draw_embedded_video` fences mpv's GL calls: depth/cull/blend/
+  scissor are disabled first; framebuffer, viewport and the state pi3d sets
+  once in `DisplayOpenGL.create` are restored afterwards, and pi3d's
+  `last_textures` / `last_shader` caches are invalidated.
+* VLC remains the fallback (backend without GL, libmpv missing or failing).
+  The 90°/270° queue guard only applies when videos would play in VLC.
+
+### Redraw On Change
+
+`FrontendRenderer._should_draw_frame()` draws a frame only while something
+animates (`PresentationEngine.needs_continuous_redraw()`,
+`OverlayManager.needs_redraw()`), when `PresentationEngine.scene_signature()`
+differs from the last drawn frame, or after `display.idle_refresh_seconds`.
+Otherwise the loop runs the slideshow logic with drawing suppressed
+(`_NoDrawBackend`) and sleeps via `DisplayBackend.wait_idle()`.  It relies on
+the backend contract `supports_idle_frames`: pi3d's `loop_running()`
+presents the frame drawn since the previous call and clears the back buffer,
+so idle iterations must not call it — the last presented frame stays on
+screen and the next drawn frame is presented by the following call.
+
 **RAM budget for Phase 1 (512MB Pi Zero 2 W — untested):**
 - Linux + systemd: ~80MB
 - Backend daemon (Python): ~60MB

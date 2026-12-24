@@ -17,7 +17,7 @@ Why :class:`typing.Protocol`?
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
@@ -29,6 +29,8 @@ __all__ = [
     "IrSocket",
     "DisplayDriver",
     "DdcController",
+    "EmbeddedVideoPlayer",
+    "EmbeddedPlayerFactory",
     "Ports",
 ]
 
@@ -216,6 +218,63 @@ class DdcController(Protocol):
     def reset_factory(self, display: int) -> None:
         """Restore the monitor to factory defaults (VCP 0x04)."""
         ...
+
+
+# ── Embedded (in-scene) video player ────────────────────────────────────────
+
+
+@runtime_checkable
+class EmbeddedVideoPlayer(Protocol):
+    """A video player that draws frames into the caller's GL context.
+
+    Unlike the VLC subprocess (which opens its own window on top of the
+    slideshow), an embedded player renders into the frontend's framebuffer,
+    so rotation, fit mode and overlays apply to video exactly as to photos.
+    All methods are called from the render thread with the GL context
+    current.
+    """
+
+    def load(self, path: str, *, fit_mode: str, background: tuple[int, int, int]) -> None:
+        """Start playing *path* (replacing anything loaded)."""
+        ...
+
+    def render(self, width: int, height: int, fbo: int = 0) -> bool:
+        """Draw the current frame into *fbo*; False until a frame is decoded."""
+        ...
+
+    @property
+    def started(self) -> bool:
+        """True once the first frame of the loaded file is ready to draw."""
+        ...
+
+    @property
+    def finished(self) -> bool:
+        """True once playback reached the end of the file (or failed)."""
+        ...
+
+    @property
+    def failed(self) -> bool:
+        """True when the loaded file could not be played."""
+        ...
+
+    def set_paused(self, paused: bool) -> None:
+        """Pause or resume playback."""
+        ...
+
+    def stop(self) -> None:
+        """Stop playback and release the decoder (the player stays usable)."""
+        ...
+
+    def close(self) -> None:
+        """Free the player and its GL resources (GL context must be current)."""
+        ...
+
+
+#: Creates an embedded player bound to the current GL context.
+#: Called as ``factory(get_proc_address, hwdec=..., profile=...)`` where
+#: ``get_proc_address`` maps a GL function name (bytes) to its address.
+#: Returns None when the player cannot be created (library missing, ...).
+EmbeddedPlayerFactory = Callable[..., "EmbeddedVideoPlayer | None"]
 
 
 # ── Injected dependency bundle ──────────────────────────────────────────────

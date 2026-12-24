@@ -42,6 +42,52 @@ logger = logging.getLogger(__name__)
 #: ``metixel.backend.frontend_liveness`` for the consumer.
 HEARTBEAT_INTERVAL = 10.0
 
+#: While nothing on screen changes, the slideshow logic (timers, preloads,
+#: video state machine, IPC) still runs at this interval — only drawing and
+#: presenting frames is skipped.  10 Hz keeps controls responsive.
+IDLE_TICK_SECONDS = 0.1
+
+#: Default safety redraw interval while idle (``display.idle_refresh_seconds``).
+DEFAULT_IDLE_REFRESH_SECONDS = 1.0
+
+
+class _NoDrawBackend:
+    """Backend proxy used for logic-only ticks while the renderer idles.
+
+    Drawing and presenting become no-ops; everything else (texture loads,
+    GPU flushes, size queries) reaches the real backend, so preloads and the
+    video state machine behave exactly as in a drawn frame.
+    """
+
+    _SUPPRESSED = frozenset(
+        {
+            "draw_rect",
+            "draw_image",
+            "draw_crossfade",
+            "draw_text",
+            "draw_embedded_video",
+            "clear",
+            "clear_depth",
+            "swap_buffers",
+        }
+    )
+
+    def __init__(self, real: DisplayBackend) -> None:
+        self._real = real
+
+    def loop_running(self) -> bool:
+        # Never present while idle: pi3d would show its freshly cleared buffer.
+        return True
+
+    def __getattr__(self, name: str) -> object:
+        if name in self._SUPPRESSED:
+            return _no_draw
+        return getattr(self._real, name)
+
+
+def _no_draw(*_args: object, **_kwargs: object) -> bool:
+    return False
+
 
 def _show_feedback(overlay: OverlayManager | None, title: str, body: str, duration: float) -> None:
     """Show a brief feedback popup on the frame display."""
@@ -82,6 +128,12 @@ class FrontendRenderer:
         # FPS tracking
         self._fps_last_time: float = 0.0
         self._fps_frame_snapshot: int = 0
+        self._idle_tick_count: int = 0
+        self._fps_idle_snapshot: int = 0
+        # Redraw-on-change state (see _should_draw_frame)
+        self._last_drawn_signature: tuple[object, ...] | None = None
+        self._last_draw_time: float = 0.0
+        self._force_redraw: bool = True
         # Liveness heartbeat (see _write_heartbeat).  The boot id is captured
         # once so a heartbeat is attributable to THIS boot; the render loop
         # only starts writing after the display backend has initialised.
@@ -344,7 +396,18 @@ class FrontendRenderer:
         )
         loader_thread.start()
 
-        while self._running and self._backend and self._backend.loop_running():
+        # ``loop_running()`` presents whatever was drawn since the previous
+        # call and starts a new frame.  ``frame_begun`` tracks that a frame
+        # has been started but nothing drawn into it yet: while idle we keep
+        # it that way, so the last presented frame stays on screen and the
+        # next drawn frame is presented by the following loop_running().
+        frame_begun = False
+        while self._running and self._backend:
+            if not frame_begun:
+                if not self._backend.loop_running():
+                    break
+                frame_begun = True
+
             # ── Swap in initial queue when loading finishes ───────────
             if _queue_ready.is_set() and self._presentation._queue_loaded is False:
                 self._presentation.set_queue(_loaded_items)
@@ -361,14 +424,24 @@ class FrontendRenderer:
             # 2. Process IPC control messages
             self._process_ipc()
 
-            # 3. Render the current frame
-            self._render_frame()
+            # 3. Render the current frame — or, when nothing on screen
+            #    changes, run the slideshow logic without drawing.
+            now = time.monotonic()
+            if self._should_draw_frame(now):
+                self._render_frame()
+                frame_begun = False
 
-            # 4. Present to screen
-            if self._backend:
-                self._backend.swap_buffers()
+                # 4. Present to screen
+                if self._backend:
+                    self._backend.swap_buffers()
 
-            self._frame_count += 1
+                self._frame_count += 1
+                self._note_frame_drawn(now)
+            else:
+                self._tick_without_drawing()
+                self._idle_tick_count += 1
+                if not self._backend or not self._backend.wait_idle(IDLE_TICK_SECONDS):
+                    break
 
             # Publish liveness for the OTA health-check.  Deliberately AFTER
             # the frame has been rendered and presented: if rendering throws,
@@ -418,16 +491,19 @@ class FrontendRenderer:
         elapsed = now - self._fps_last_time
         if elapsed >= 5.0:
             frames = self._frame_count - self._fps_frame_snapshot
+            idle = self._idle_tick_count - self._fps_idle_snapshot
             fps = frames / elapsed
             logger.debug(
-                "FPS: %.1f (target=%d, frames=%d, elapsed=%.1fs)",
+                "FPS: %.1f (target=%d, frames=%d, idle_ticks=%d, elapsed=%.1fs)",
                 fps,
                 self._config.display.get("fps_limit", 30),
                 frames,
+                idle,
                 elapsed,
             )
             self._fps_last_time = now
             self._fps_frame_snapshot = self._frame_count
+            self._fps_idle_snapshot = self._idle_tick_count
 
     # Track last resource log time (class-level to survive across frames)
     _last_resource_log: float = 0.0
@@ -498,6 +574,61 @@ class FrontendRenderer:
             if gpu and "gpu_total_mb" in gpu:
                 logger.debug("GPU: %s", format_gpu_stats(gpu))
 
+    # -- Redraw on change ----------------------------------------------------
+
+    def _idle_frames_enabled(self) -> bool:
+        """Skip drawing unchanged frames (``display.redraw_on_change``)."""
+        if not self._backend or not self._backend.supports_idle_frames:
+            return False
+        return bool(self._config.display.get("redraw_on_change", True))
+
+    def _should_draw_frame(self, now: float) -> bool:
+        """Decide whether this loop iteration draws and presents a frame.
+
+        Frames are drawn while anything animates (transitions, embedded
+        video, boot screen, message slide-ins), whenever the still picture
+        changed, and at least every ``display.idle_refresh_seconds`` as a
+        safety net.  Otherwise the previous frame simply stays on screen.
+        """
+        if not self._idle_frames_enabled() or self._force_redraw:
+            return True
+        if self._overlay is not None and self._overlay.needs_redraw():
+            return True
+        presentation = self._presentation
+        if presentation is None:
+            return True
+        if presentation.needs_continuous_redraw():
+            return True
+        if presentation.scene_signature() != self._last_drawn_signature:
+            return True
+        try:
+            refresh = float(
+                self._config.display.get("idle_refresh_seconds", DEFAULT_IDLE_REFRESH_SECONDS)
+            )
+        except (TypeError, ValueError):
+            refresh = DEFAULT_IDLE_REFRESH_SECONDS
+        return refresh > 0 and now - self._last_draw_time >= refresh
+
+    def _note_frame_drawn(self, now: float) -> None:
+        self._last_draw_time = now
+        self._force_redraw = False
+        if self._presentation is not None:
+            self._last_drawn_signature = self._presentation.scene_signature()
+
+    def _tick_without_drawing(self) -> None:
+        """Advance slideshow and overlay state without drawing anything."""
+        presentation = self._presentation
+        if presentation is None or not self._backend:
+            return
+        real_backend = presentation._backend
+        presentation._backend = _NoDrawBackend(real_backend)  # type: ignore[assignment]
+        try:
+            presentation.render()
+        finally:
+            presentation._backend = real_backend
+        self._update_overlay_state()
+        self._check_boot_finished()
+
     def _render_frame(self) -> None:
         """Render a single frame."""
         if not self._backend or not self._presentation:
@@ -510,9 +641,20 @@ class FrontendRenderer:
         # Clear depth first so slideshow depth values don't occlude overlay.
         self._backend.clear_depth()
         if self._overlay:
+            self._update_overlay_state()
+            self._overlay.draw(self._backend)
+
+        self._check_boot_finished()
+
+    def _update_overlay_state(self) -> None:
+        """Feed slideshow state to the overlay layers (timers, boot fade)."""
+        if self._overlay and self._presentation:
             # Pass video state so message timers pause during VLC playback
+            # (VLC's window hides the overlays).  Embedded video is drawn
+            # under the overlays, so messages stay visible and keep timing.
             video_playing = (
                 self._presentation._video_state != 0  # _VIDEO_IDLE
+                and not getattr(self._presentation, "_video_embedded", False)
                 if hasattr(self._presentation, "_video_state")
                 else False
             )
@@ -543,8 +685,8 @@ class FrontendRenderer:
                     "queue_size": queue_size,
                 }
             )
-            self._overlay.draw(self._backend)
 
+    def _check_boot_finished(self) -> None:
         # ── Boot → slideshow transition ───────────────────────────────
         # When the boot layer finishes fading, reset the first slide's
         # display timer so it gets its full configured duration.
@@ -579,6 +721,7 @@ class FrontendRenderer:
             old_log_level = self._config.system.get("log_level", "NONE")
             self._config = Config.load(self._config_path)
             self._config_mtime = new_mtime
+            self._force_redraw = True
             # Re-initialize components that depend on config
             if self._presentation:
                 self._presentation.reload_config(self._config)
@@ -941,7 +1084,7 @@ class FrontendRenderer:
         # it outlives a frontend restart and sits on top of the new one.
         if self._presentation is not None:
             try:
-                self._presentation._video_stop()
+                self._presentation.shutdown_video()
             except Exception:
                 logger.warning("Failed to stop video during shutdown", exc_info=True)
 

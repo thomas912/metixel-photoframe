@@ -248,7 +248,28 @@ class VideoProcessor:
                 "hdr_support": self._cfg.get("transcode_hdr_support", False),
             }
 
-        return dict(VideoProcessor.PROFILES.get(profile_key, VideoProcessor.PROFILES["pi3"]))
+        profile = dict(VideoProcessor.PROFILES.get(profile_key, VideoProcessor.PROFILES["pi3"]))
+        return self._cap_profile_to_screen(profile)
+
+    def _cap_profile_to_screen(self, profile: dict[str, Any]) -> dict[str, Any]:
+        """Limit a board profile's resolution to what the panel can show.
+
+        The Pi 4/5 profiles allow 4K, so a 4K source on a 1280x800 panel was
+        kept (or re-encoded) at 4K and decoded at 4K for every playback.
+        Capping both dimensions to the panel's *long* side keeps enough
+        pixels for any fit mode and orientation (``cover`` crops, a rotated
+        panel swaps width and height) while cutting decode work sharply.
+        Opt out with ``video.transcode_cap_to_screen = false``.
+        """
+        if not self._cfg.get("transcode_cap_to_screen", True):
+            return profile
+        long_side = max(int(self._screen_w or 0), int(self._screen_h or 0))
+        if long_side <= 0:
+            return profile
+        for key in ("max_width", "max_height"):
+            limit = int(profile.get(key, 0) or 0)
+            profile[key] = min(limit, long_side) if limit > 0 else long_side
+        return profile
 
     def update_config(self, video_config: dict[str, Any]) -> None:
         """Update transcoding settings at runtime without recreating the processor.

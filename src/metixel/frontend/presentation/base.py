@@ -16,6 +16,7 @@ from metixel.frontend.presentation.transitions import TransitionEngine
 from metixel.shared.config import Config
 from metixel.shared.models import MediaItem, MediaType
 from metixel.shared.paths import resolve_install_path
+from metixel.shared.ports import EmbeddedPlayerFactory
 
 
 class BaseEngineState:
@@ -64,6 +65,13 @@ class BaseEngineState:
     _video_paused: bool
     _video_last_frame_loaded: bool
     _video_last_frame_tex: Any | None
+    #: True while the current video plays in-scene (embedded player).
+    _video_embedded: bool
+    #: Shared embedded player (created on first video, reused).
+    _embedded_player: Any
+    #: Set once creating the embedded player failed — VLC is used instead.
+    _embedded_unavailable: bool
+    _embedded_player_factory: EmbeddedPlayerFactory | None
 
     @property
     def _inactive(self) -> int:
@@ -139,3 +147,8 @@ class BaseEngineState:
     def _video_stop(self) -> None: ...
     def _video_tick(self) -> None: ...
     def _write_current_media(self) -> None: ...
+    def _embedded_video_available(self) -> bool:
+        raise NotImplementedError
+
+    def _player_choice(self) -> str:
+        raise NotImplementedError

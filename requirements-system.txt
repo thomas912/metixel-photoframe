@@ -24,6 +24,9 @@ vlc-bin
 vlc-plugin-base
 vlc-plugin-video-output
 vlc-data
+# libmpv: embedded video player drawing into the frontend's GL context
+# (python-mpv in requirements-pip.txt).  VLC above remains the fallback.
+libmpv2
 cpulimit
 
 # Input / CEC / DDC

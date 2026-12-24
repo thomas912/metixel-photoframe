@@ -45,6 +45,21 @@ _SHADER_DIR = Path(__file__).resolve().parent / "shaders"
 # from FORMAT_MODES. We use GL_RGB (3 bytes/pixel) for compatibility.
 GPU_TEXTURE_FORMAT_GL_RGB: int = 0
 
+# GL enums used to fence off an embedded video player's GL calls from
+# pi3d's state (see ``Pi3dBackend.draw_embedded_video``).
+_GL_DEPTH_TEST = 0x0B71
+_GL_CULL_FACE = 0x0B44
+_GL_BLEND = 0x0BE2
+_GL_SCISSOR_TEST = 0x0C11
+_GL_FRAMEBUFFER = 0x8D40
+_GL_BACK = 0x0405
+_GL_CW = 0x0900
+_GL_LESS = 0x0201
+_GL_SRC_ALPHA = 0x0302
+_GL_ONE_MINUS_SRC_ALPHA = 0x0303
+_GL_TEXTURE0 = 0x84C0
+_GL_UNPACK_ALIGNMENT = 0x0CF5
+
 
 class Pi3dBackend(DisplayBackend):
     """Display backend using pi3d with Mesa EGL.
@@ -98,6 +113,9 @@ class Pi3dBackend(DisplayBackend):
         self._gpu_info = GpuInfo()
         self._wlr_output_mgr = WlrOutput()
         self._display_power = DisplayPower(self._wlr_output_mgr)
+
+        # ctypes handle for eglGetProcAddress (embedded video, lazily bound)
+        self._egl_get_proc_address: Any = None
 
     # -- Properties ----------------------------------------------------------
 
@@ -769,6 +787,122 @@ class Pi3dBackend(DisplayBackend):
         The background color set at ``Display.create()`` is used.
         All sprites and matte bars render on top of the cleared background.
         """
+
+    # -- Idle frames ---------------------------------------------------------
+
+    @property
+    def supports_idle_frames(self) -> bool:
+        """pi3d keeps the last swapped frame on screen until the next swap.
+
+        ``Display.loop_running()`` presents the frame drawn since the previous
+        call and then clears the back buffer.  Not calling it leaves the
+        previously presented frame visible, so the renderer can idle.
+        """
+        return self._display is not None
+
+    def wait_idle(self, seconds: float) -> bool:
+        """Sleep without touching pi3d (no swap, no clear)."""
+        if self._display is None:
+            return False
+        time.sleep(max(0.0, seconds))
+        # Keep the frame-pacing clock current so the first drawn frame after
+        # an idle stretch is not delayed by a stale deadline.
+        self._last_frame_time = time.monotonic()
+        return self._running
+
+    # -- Embedded (in-scene) video ------------------------------------------
+
+    def gl_get_proc_address(self) -> Any:
+        """Resolve GL entry points via ``eglGetProcAddress`` for libmpv.
+
+        pi3d's context is EGL + GLES on every supported platform, so the
+        same resolver works under cage/XWayland and on bare KMS.
+        """
+        if self._display is None or self._pi3d is None:
+            return None
+        if self._egl_get_proc_address is None:
+            try:
+                import ctypes
+                import ctypes.util
+
+                from pi3d.constants import openegl
+
+                egl = openegl
+                if egl is None:
+                    egl = ctypes.CDLL(ctypes.util.find_library("EGL") or "libEGL.so.1")
+                fn = egl.eglGetProcAddress
+                fn.restype = ctypes.c_void_p
+                fn.argtypes = [ctypes.c_char_p]
+                self._egl_get_proc_address = fn
+            except Exception:
+                logger.warning("eglGetProcAddress unavailable — no embedded video", exc_info=True)
+                return None
+        resolver = self._egl_get_proc_address
+
+        def _resolve(name: bytes) -> int:
+            return int(resolver(name) or 0)
+
+        return _resolve
+
+    def draw_embedded_video(self, player: Any) -> bool:
+        """Let the embedded player draw into the default framebuffer.
+
+        pi3d sets most GL state once at start-up and caches the last bound
+        textures/shader, so the player's own GL calls must be fenced off:
+        state the player could trip over is disabled first, and everything
+        pi3d relies on is restored afterwards.
+        """
+        if self._display is None or self._pi3d is None or player is None:
+            return False
+        try:
+            from pi3d.constants import opengles as gl
+        except Exception:
+            return False
+
+        w, h = int(self._display.width), int(self._display.height)
+        drawn = False
+        try:
+            # Depth/cull/blend/scissor would clip or tint the player's quads.
+            for cap in (_GL_DEPTH_TEST, _GL_CULL_FACE, _GL_BLEND, _GL_SCISSOR_TEST):
+                gl.glDisable(cap)
+            drawn = bool(player.render(w, h, 0))
+        except Exception:
+            logger.warning("Embedded video render failed", exc_info=True)
+            drawn = False
+        finally:
+            self._restore_pi3d_gl_state(gl, w, h)
+        return drawn
+
+    def _restore_pi3d_gl_state(self, gl: Any, w: int, h: int) -> None:
+        """Re-apply the GL state pi3d sets once in ``DisplayOpenGL.create``."""
+        import ctypes
+
+        gl.glBindFramebuffer(_GL_FRAMEBUFFER, 0)
+        gl.glViewport(0, 0, w, h)
+        gl.glEnable(_GL_CULL_FACE)
+        gl.glCullFace(_GL_BACK)
+        gl.glFrontFace(_GL_CW)
+        gl.glEnable(_GL_DEPTH_TEST)
+        gl.glDepthFunc(_GL_LESS)
+        gl.glDepthMask(ctypes.c_ubyte(1))
+        gl.glBlendFuncSeparate(_GL_SRC_ALPHA, _GL_ONE_MINUS_SRC_ALPHA, 1, _GL_ONE_MINUS_SRC_ALPHA)
+        gl.glColorMask(ctypes.c_ubyte(1), ctypes.c_ubyte(1), ctypes.c_ubyte(1), ctypes.c_ubyte(0))
+        gl.glActiveTexture(_GL_TEXTURE0)
+        gl.glPixelStorei(_GL_UNPACK_ALIGNMENT, 4)
+        # On GLES 3 mpv draws through a vertex array object.  pi3d sets its
+        # vertex attributes without one, so a VAO left bound would capture
+        # pi3d's pointers and corrupt mpv's next frame.
+        bind_vao = getattr(gl, "glBindVertexArray", None)
+        if bind_vao is not None:
+            with contextlib.suppress(Exception):
+                bind_vao(0)
+        # pi3d skips glBindTexture/glUseProgram when it thinks the same
+        # texture/shader is still bound; the player rebound both.
+        disp = self._display
+        if hasattr(disp, "last_textures"):
+            disp.last_textures = [None] * len(disp.last_textures)
+        if hasattr(disp, "last_shader"):
+            disp.last_shader = None
 
     # -- Power Management ----------------------------------------------------
 

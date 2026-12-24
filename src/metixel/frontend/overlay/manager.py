@@ -43,6 +43,19 @@ class OverlayManager:
                 except Exception:
                     logger.exception("Layer update failed: %s", layer.name)
 
+    def needs_redraw(self) -> bool:
+        """True while any visible layer is animating."""
+        for layer in self._layers:
+            if not layer.visible:
+                continue
+            try:
+                if layer.needs_redraw():
+                    return True
+            except Exception:
+                logger.exception("Layer needs_redraw failed: %s", layer.name)
+                return True
+        return False
+
     def draw(self, backend: DisplayBackend) -> None:
         if not backend:
             return

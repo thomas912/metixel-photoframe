@@ -32,6 +32,7 @@ from metixel.shared.io import atomic_write_json
 from metixel.shared.media import IMAGE_EXTENSIONS, content_hash
 from metixel.shared.models import MediaItem, MediaType
 from metixel.shared.paths import resolve_install_path, run_path
+from metixel.shared.ports import EmbeddedPlayerFactory
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +51,12 @@ class PresentationEngine(
     or video frame. Transitions crossfade between the two slots.
     """
 
-    def __init__(self, config: Config, backend: DisplayBackend) -> None:
+    def __init__(
+        self,
+        config: Config,
+        backend: DisplayBackend,
+        embedded_player_factory: EmbeddedPlayerFactory | None = None,
+    ) -> None:
         self._config = config
         self._backend = backend
 
@@ -114,6 +120,12 @@ class PresentationEngine(
         self._video_paused: bool = False  # True when SIGSTOP sent to VLC
         self._video_last_frame_loaded: bool = False
         self._video_last_frame_tex: Any | None = None  # preloaded before VLC starts
+        # True while the current video plays in-scene (libmpv) rather than
+        # in VLC's window.  The player is created once and reused.
+        self._video_embedded: bool = False
+        self._embedded_player: Any = None
+        self._embedded_unavailable: bool = False
+        self._embedded_player_factory = embedded_player_factory
 
     @property
     def _cache_base(self) -> str:
@@ -246,20 +258,29 @@ class PresentationEngine(
     def reload_config(self, config: Config) -> None:
         old_video = self._video_playback_enabled(self._config)
         new_video = self._video_playback_enabled(config)
+        old_player = self._player_choice()
         self._config = config
+        new_player = self._player_choice()
+        if old_player != new_player:
+            # A different player changes which videos may play at 90/270°.
+            # Let a previously failed embedded player be retried.
+            self._embedded_unavailable = False
         self._transitions.reload_config(config)
         self._fit_mode_cache = config.slideshow.get("fit_mode", "contain")
         self._layout_cache.clear()
 
-        if old_video != new_video:
+        if old_video != new_video or old_player != new_player:
             # Re-apply the video guardrails to the unfiltered backend
             # playlist.  Rescanning the watch folder here would replace the
             # backend-processed items with raw stubs (no dimensions, no
             # cache paths, no Immich items, only the first watch path).
             logger.info(
-                "Video playback toggled (%s → %s) — re-filtering queue (%d items)",
+                "Video playback (%s → %s) or player (%s → %s) changed — "
+                "re-filtering queue (%d items)",
                 old_video,
                 new_video,
+                old_player,
+                new_player,
                 len(self._all_items),
             )
             self.set_queue(self._all_items)

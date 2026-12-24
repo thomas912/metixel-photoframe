@@ -64,6 +64,16 @@ class OverlayLayer(ABC):
     def visible(self, value: bool) -> None:
         self._visible = value
 
+    def needs_redraw(self) -> bool:
+        """Whether this layer is animating and needs frames drawn continuously.
+
+        The renderer skips drawing frames when nothing on screen changes.
+        Layers that animate (spinners, slide-ins, fades) return True while
+        animating.  The default is conservative: a visible layer always asks
+        for frames, so layers written before this hook keep working.
+        """
+        return self._visible
+
     # -- Z-value helpers ----------------------------------------------------
 
     def next_z(self, step: float = 0.001) -> float:

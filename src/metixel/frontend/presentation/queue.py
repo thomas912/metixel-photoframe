@@ -39,13 +39,15 @@ class PlaylistControllerMixin(BaseEngineState):
             "max_duration_seconds",
             self._config.slideshow.get("video_max_duration_seconds", 0),
         )
-        # Portrait (90/270°) — the current VLC subprocess player cannot
-        # display videos on a rotated output (its X11 window pops blank
-        # over the poster before the first frame).  This is a backend
-        # guard so portrait mode can never have video playback available
+        # 90/270° rotation — the VLC subprocess player cannot display
+        # videos on a rotated output (its X11 window pops blank over the
+        # poster before the first frame).  The embedded (libmpv) player
+        # draws into our own GL context and works at any rotation, so the
+        # guard only applies when videos would fall back to VLC.  This is a
+        # backend guard so a rotated VLC setup can never have video playback
         # regardless of how `playback_enabled` was set (config, API, file).
         rotation = int(self._config.display.get("rotation", 0) or 0) % 360
-        rotation_blocks_video = rotation in (90, 270)
+        rotation_blocks_video = rotation in (90, 270) and not self._embedded_video_available()
 
         filtered: list[MediaItem] = []
         skipped_playback: int = 0
@@ -60,7 +62,7 @@ class PlaylistControllerMixin(BaseEngineState):
                 filtered.append(item)
                 continue
 
-            # 0. Portrait rotation — videos cannot play at 90/270°.
+            # 0. Rotation — VLC cannot play videos at 90/270°.
             if rotation_blocks_video:
                 skipped_rotation += 1
                 continue
@@ -104,7 +106,7 @@ class PlaylistControllerMixin(BaseEngineState):
         if skipped_rotation:
             logger.info(
                 "Video playback unavailable at %d° rotation — filtered %d videos "
-                "(portrait: current player cannot display rotated video)",
+                "(VLC cannot display rotated video; install libmpv for in-scene playback)",
                 rotation,
                 skipped_rotation,
             )
@@ -212,16 +214,16 @@ class PlaylistControllerMixin(BaseEngineState):
             "max_duration_seconds",
             self._config.slideshow.get("video_max_duration_seconds", 0),
         )
-        # Portrait (90/270°) — block videos (see set_queue for rationale).
+        # 90/270° with VLC — block videos (see set_queue for rationale).
         rotation = int(self._config.display.get("rotation", 0) or 0) % 360
-        rotation_blocks_video = rotation in (90, 270)
+        rotation_blocks_video = rotation in (90, 270) and not self._embedded_video_available()
 
         filtered: list[MediaItem] = []
         for item in new_items:
             if item.media_type != MediaType.VIDEO:
                 filtered.append(item)
                 continue
-            # Portrait rotation — block videos entirely
+            # Rotation with VLC — block videos entirely
             if rotation_blocks_video:
                 continue
             # Backend capability — software renderers can't play videos

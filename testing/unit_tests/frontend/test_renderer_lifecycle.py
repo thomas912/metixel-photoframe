@@ -28,10 +28,11 @@ def renderer(tmp_path: Path, monkeypatch) -> FrontendRenderer:
 class TestShutdown:
     def test_stops_running_video_before_destroying_backend(self, renderer):
         """A VLC subprocess is not owned by the display backend — it must be
-        killed explicitly or it outlives the frontend restart."""
+        killed explicitly or it outlives the frontend restart.  The embedded
+        player's GL resources must also be freed while the context exists."""
         calls: list[str] = []
         presentation = mock.MagicMock()
-        presentation._video_stop.side_effect = lambda: calls.append("video_stop")
+        presentation.shutdown_video.side_effect = lambda: calls.append("video_stop")
         backend = mock.MagicMock()
         backend.destroy.side_effect = lambda: calls.append("destroy")
         renderer._presentation = presentation
@@ -44,7 +45,7 @@ class TestShutdown:
 
     def test_video_stop_failure_does_not_abort_shutdown(self, renderer):
         presentation = mock.MagicMock()
-        presentation._video_stop.side_effect = RuntimeError("boom")
+        presentation.shutdown_video.side_effect = RuntimeError("boom")
         backend = mock.MagicMock()
         renderer._presentation = presentation
         renderer._backend = backend

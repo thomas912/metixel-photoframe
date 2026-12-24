@@ -9,7 +9,9 @@ engine and widget layer never import hardware-specific libraries directly.
 from __future__ import annotations
 
 import logging
+import time
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -253,6 +255,52 @@ class DisplayBackend(ABC):
         buffer (tkinter); GPU backends should clear their depth buffer.
         """
         pass
+
+    # -- Idle frames (redraw only on change) ---------------------------------
+
+    @property
+    def supports_idle_frames(self) -> bool:
+        """Whether the renderer may skip drawing frames when nothing changed.
+
+        A backend that returns True guarantees that the last presented frame
+        stays on screen while :meth:`wait_idle` is called instead of
+        :meth:`loop_running`, and that the next :meth:`loop_running` presents
+        whatever was drawn after the previous one.  Default False: the
+        renderer then draws every frame, exactly as before.
+        """
+        return False
+
+    def wait_idle(self, seconds: float) -> bool:
+        """Sleep for an idle tick without presenting a frame.
+
+        Returns True while the display should keep running.  Only called
+        when :attr:`supports_idle_frames` is True.
+        """
+        time.sleep(max(0.0, seconds))
+        return self.is_running
+
+    # -- In-scene (embedded) video ------------------------------------------
+
+    def gl_get_proc_address(self) -> Callable[[bytes], int] | None:
+        """Return a GL function-pointer resolver for embedded video players.
+
+        An embedded player (libmpv's render API) draws video frames into
+        this backend's own GL context, so rotation, fit and overlays apply
+        to video exactly as they do to photos.  The resolver maps a GL
+        function name to its address (``eglGetProcAddress``).  Returns
+        None when the backend has no GL context — the frontend then uses
+        the VLC subprocess player instead.
+        """
+        return None
+
+    def draw_embedded_video(self, player: Any) -> bool:
+        """Draw the current frame of an embedded video player full-screen.
+
+        Called after the underlying still frame is drawn and before the
+        overlays.  Returns True if a video frame was drawn; False leaves the
+        still frame visible (no frame decoded yet, or no GL support).
+        """
+        return False
 
     @property
     def supports_video(self) -> bool:

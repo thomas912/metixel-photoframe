@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- **In-scene video player (libmpv).** Videos can now be drawn inside the
+  slideshow's own GL context through libmpv's render API instead of in VLC's
+  separate window. Rotation, fit mode and overlays apply to video exactly as
+  to photos, so **videos play at 90°/270° rotation**, and on-screen messages
+  stay visible during playback. The first/last-frame hand-offs are kept, so
+  crossfades into and out of videos are unchanged. New `video.player_backend`
+  choices: `auto` (built-in when libmpv is installed, else VLC — default),
+  `mpv`, `vlc`; tuning via `video.mpv_hwdec` (default `auto-safe`) and
+  `video.mpv_profile` (default `fast`). The web UI's Video Player selector is
+  now visible, and the 90°/270° video lock only applies when VLC is selected.
+  Adds `libmpv2` (apt) and `mpv` (python-mpv, pip).
+- **Redraw only on change.** The render loop no longer redraws a still slide
+  30 times a second: frames are drawn during transitions, embedded video,
+  boot/message animations and whenever the picture changes, with a safety
+  redraw every `display.idle_refresh_seconds` (default 1 s). Slideshow logic
+  (timers, preloads, VLC monitoring, controls) keeps running at 10 Hz. Cuts
+  GPU load and heat on mostly-still frames. `display.redraw_on_change: false`
+  restores drawing every frame.
+
+### Changed
+
+- **Video transcodes are capped to the panel.** The Pi 4/5 profiles allowed
+  4K, so 4K sources were kept (or re-encoded) at 4K and decoded at 4K on every
+  playback even on small panels. Board profiles are now capped to the panel's
+  long side (`video.transcode_cap_to_screen`, default on). Existing oversized
+  cached transcodes are re-encoded once.
+
 ### Fixed
 
 - **DSI panels (Raspberry Pi Touch Display 2) now work.** Built-in DSI/DPI

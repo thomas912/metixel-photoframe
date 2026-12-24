@@ -382,15 +382,17 @@ import { bindDdcControls, loadDdcControls } from "./ddc-controls.js";
             };
         }
         setChecked("cfg-video-enabled", v.playback_enabled === true);
-        // Portrait (90/270°) — the current player cannot display rotated
-        // video, so force the toggle off and inform the user.  This is a
-        // GUI companion to the backend guard in queue.py which excludes
-        // videos from the playlist regardless of playback_enabled.
+        setValue("cfg-video-player-backend", v.player_backend || "auto");
+        // 90/270° rotation — the VLC player cannot display rotated video, so
+        // with VLC selected force the toggle off and inform the user.  The
+        // built-in (mpv) player draws in-scene and works at any rotation.
+        // GUI companion to the backend guard in queue.py.
         var rotNum = Number(((config.display || {}).rotation) || 0) % 360;
-        var portrait = (rotNum === 90 || rotNum === 270);
+        var rotated = (rotNum === 90 || rotNum === 270);
+        var vlcOnly = (v.player_backend || "auto") === "vlc";
         var vidEnabled = document.getElementById("cfg-video-enabled");
         var vidWarn = document.getElementById("cfg-video-rotation-warning");
-        if (portrait) {
+        if (rotated && vlcOnly) {
             setChecked("cfg-video-enabled", false);
             if (vidEnabled) vidEnabled.disabled = true;
             if (vidWarn) vidWarn.classList.remove("hidden");
@@ -398,7 +400,6 @@ import { bindDdcControls, loadDdcControls } from "./ddc-controls.js";
             if (vidEnabled) vidEnabled.disabled = false;
             if (vidWarn) vidWarn.classList.add("hidden");
         }
-        setValue("cfg-video-player-backend", v.player_backend || "auto");
         setValue("cfg-video-max-duration", v.max_duration_seconds || 0);
         setChecked("cfg-transcode-enabled", v.transcoding_enabled !== false);
         setValue("cfg-transcode-max-width", v.transcode_max_width || 0);

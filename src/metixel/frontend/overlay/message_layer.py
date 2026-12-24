@@ -226,6 +226,16 @@ class MessageLayer(OverlayLayer):
                 m.state = "done"
                 m._alpha = 0.0
 
+    def needs_redraw(self) -> bool:
+        """Animate only while a message slides in or out.
+
+        A message sitting fully visible is static; its auto-dismiss timer is
+        advanced by :meth:`update`, which the renderer keeps calling while
+        idle, so the slide-out still starts on time.
+        """
+        with self._lock:
+            return any(m.state in ("hidden", "sliding_in", "sliding_out") for m in self._msgs)
+
     def draw(self, backend: DisplayBackend) -> None:
         self.reset_z()
         # Lazy-init textures (created once, reused every frame)

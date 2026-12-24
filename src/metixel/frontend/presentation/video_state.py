@@ -10,6 +10,7 @@ import os
 import signal
 import subprocess
 import time
+from typing import Any
 
 from metixel.frontend.presentation.base import BaseEngineState
 from metixel.shared.models import MediaItem, MediaType
@@ -97,6 +98,27 @@ class VideoStateMachineMixin(BaseEngineState):
         resolved_fit = self._resolve_fit_mode(item)
 
         # ── Launch player backend ──────────────────────────────────────
+        # Prefer the embedded (in-scene) player: it draws into our own GL
+        # context, so it works at every rotation and needs no window swap.
+        player = self._get_embedded_player()
+        if player is not None:
+            self._video_launch_embedded(player, item, video_path, vw, vh, duration, resolved_fit)
+            return
+
+        # VLC's separate window cannot show video on a 90°/270° output (it
+        # pops blank over the poster).  The queue normally filters these
+        # out; this covers an embedded player that failed after queueing.
+        rotation = int(self._config.display.get("rotation", 0) or 0) % 360
+        if rotation in (90, 270):
+            logger.warning(
+                "Skipping video at %d° rotation — embedded player unavailable and "
+                "VLC cannot display rotated video: %s",
+                rotation,
+                video_path,
+            )
+            self._advance()
+            return
+
         self._video_launch_vlc(
             item,
             video_path,
@@ -129,52 +151,8 @@ class VideoStateMachineMixin(BaseEngineState):
         Phase 2 (OPTIMISE) — the frontend never runs ffmpeg/ffprobe.
         """
 
-        # --- Load last frame into GPU texture BEFORE launching VLC ----
-        # Order: ① load from disk → ② force GL upload → ③ wait for DMA
-        # → ④ verify GL texture is valid.  Only THEN continue.
-        # Done BEFORE drawing the first frame to buffers — load_opengl()
-        # binds the texture, which can momentarily affect pi3d's render
-        # state.  Drawing the first frame afterwards overwrites it.
-        self._video_last_frame_tex = None
-        if item.last_frame_path is not None and item.last_frame_path.exists():
-            try:
-                tex = self._backend.load_texture(item.last_frame_path)
-                if hasattr(tex, "load_opengl"):
-                    tex.load_opengl()
-                self._backend.flush_gpu()
-                gl_id = getattr(tex, "_tex", None)
-                if gl_id is None or (hasattr(gl_id, "value") and gl_id.value == 0):
-                    logger.error(
-                        "Last frame GL texture is invalid (gl_id=%s) — skipping video: %s",
-                        gl_id,
-                        video_path,
-                    )
-                    self._unload_texture(tex)
-                    self._advance()
-                    return
-                self._video_last_frame_tex = tex
-                logger.debug(
-                    "Last frame ready for %s: %s (gl_id=%s)",
-                    video_path,
-                    item.last_frame_path,
-                    gl_id,
-                )
-            except Exception:
-                logger.exception(
-                    "Failed to load last frame for %s: %s — "
-                    "skipping video to avoid black screen on VLC exit",
-                    video_path,
-                    item.last_frame_path,
-                )
-                self._advance()
-                return
-        else:
-            logger.warning(
-                "Last frame not cached for %s — "
-                "backend should have pre-generated this during OPTIMISE. "
-                "First frame will persist after video ends.",
-                video_path,
-            )
+        if not self._preload_last_frame(item, video_path):
+            return
 
         # --- Draw first frame to both buffers AFTER last-frame load ---
         # Must be done AFTER loading the last frame — load_opengl()
@@ -245,6 +223,216 @@ class VideoStateMachineMixin(BaseEngineState):
             self._video_last_frame_tex is not None,
         )
 
+    def _preload_last_frame(self, item: MediaItem, video_path: str) -> bool:
+        """Load the video's last frame into a verified GL texture.
+
+        Done before any player starts so the end of the video can never
+        reveal a black frame.  Returns False (after advancing past the video)
+        when the cached frame exists but cannot be uploaded.
+        """
+        # --- Load last frame into GPU texture BEFORE launching the player
+        # Order: ① load from disk → ② force GL upload → ③ wait for DMA
+        # → ④ verify GL texture is valid.  Only THEN continue.
+        # Done BEFORE drawing the first frame to buffers — load_opengl()
+        # binds the texture, which can momentarily affect pi3d's render
+        # state.  Drawing the first frame afterwards overwrites it.
+        self._video_last_frame_tex = None
+        if item.last_frame_path is not None and item.last_frame_path.exists():
+            try:
+                tex = self._backend.load_texture(item.last_frame_path)
+                if hasattr(tex, "load_opengl"):
+                    tex.load_opengl()
+                self._backend.flush_gpu()
+                gl_id = getattr(tex, "_tex", None)
+                if gl_id is None or (hasattr(gl_id, "value") and gl_id.value == 0):
+                    logger.error(
+                        "Last frame GL texture is invalid (gl_id=%s) — skipping video: %s",
+                        gl_id,
+                        video_path,
+                    )
+                    self._unload_texture(tex)
+                    self._advance()
+                    return False
+                self._video_last_frame_tex = tex
+                logger.debug(
+                    "Last frame ready for %s: %s (gl_id=%s)",
+                    video_path,
+                    item.last_frame_path,
+                    gl_id,
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to load last frame for %s: %s — "
+                    "skipping video to avoid black screen on VLC exit",
+                    video_path,
+                    item.last_frame_path,
+                )
+                self._advance()
+                return False
+        else:
+            logger.warning(
+                "Last frame not cached for %s — "
+                "backend should have pre-generated this during OPTIMISE. "
+                "First frame will persist after video ends.",
+                video_path,
+            )
+
+        return True
+
+    # ------------------------------------------------------------------
+    # Embedded (in-scene) player — libmpv drawing into our GL context
+    # ------------------------------------------------------------------
+
+    def _player_choice(self) -> str:
+        """Configured player: ``auto`` (embedded, else VLC), ``mpv`` or ``vlc``."""
+        video_cfg = self._config.video if hasattr(self._config, "video") else {}
+        return str(video_cfg.get("player_backend", "auto") or "auto").strip().lower()
+
+    def _gl_resolver(self) -> Any:
+        """The backend's GL resolver, if it really resolves GL functions.
+
+        Probing ``glGetString`` proves a GL library is loaded and gives a
+        real address; anything else (no GL, a stub) means no embedded video.
+        """
+        resolver = self._backend.gl_get_proc_address()
+        if resolver is None or not callable(resolver):
+            return None
+        try:
+            address = resolver(b"glGetString")
+        except Exception:
+            return None
+        if not isinstance(address, int) or isinstance(address, bool) or address <= 0:
+            return None
+        return resolver
+
+    def _embedded_video_available(self) -> bool:
+        """Whether videos can play in-scene (used by the rotation guard).
+
+        Cheap — never creates the player (that needs the GL context and
+        happens on first playback).
+        """
+        if self._player_choice() == "vlc" or self._embedded_unavailable:
+            return False
+        if self._embedded_player is not None:
+            return True
+        if self._gl_resolver() is None:
+            return False
+        if self._embedded_player_factory is not None:
+            return True
+        from metixel.shared.adapters import libmpv_available
+
+        return libmpv_available()
+
+    def _get_embedded_player(self) -> Any:
+        """Return the shared embedded player, creating it on first use.
+
+        Returns None (and remembers it) when the backend has no GL context
+        or libmpv is missing/broken — playback then falls back to VLC.
+        """
+        if self._player_choice() == "vlc":
+            return None
+        if self._embedded_player is not None:
+            return self._embedded_player
+        if self._embedded_unavailable:
+            return None
+
+        resolver = self._gl_resolver()
+        player = None
+        if resolver is not None:
+            factory = self._embedded_player_factory
+            if factory is None:
+                from metixel.shared.adapters import create_libmpv_player
+
+                factory = create_libmpv_player
+            video_cfg = self._config.video if hasattr(self._config, "video") else {}
+            try:
+                player = factory(
+                    resolver,
+                    hwdec=str(video_cfg.get("mpv_hwdec", "auto-safe") or "auto-safe"),
+                    profile=str(video_cfg.get("mpv_profile", "fast") or ""),
+                )
+            except Exception:
+                logger.warning("Embedded video player failed to start", exc_info=True)
+                player = None
+
+        if player is None:
+            self._embedded_unavailable = True
+            logger.warning(
+                "Embedded video player unavailable (player_backend=%s) — using VLC",
+                self._player_choice(),
+            )
+            return None
+
+        self._embedded_player = player
+        return player
+
+    def _video_launch_embedded(
+        self,
+        player: Any,
+        item: MediaItem,
+        video_path: str,
+        vw: int,
+        vh: int,
+        duration: float,
+        resolved_fit: str,
+    ) -> None:
+        """Start in-scene playback.
+
+        The first frame is already in the active slot and stays on screen
+        until the player has decoded its first frame (``player.started``);
+        from then on the video is drawn over it every frame.  The last frame
+        is swapped in underneath at 50 % (as with VLC), so when playback
+        ends the identical still is revealed and crossfades out normally.
+        """
+        if not self._preload_last_frame(item, video_path):
+            return
+
+        matte = self._config.slideshow.get("matte_color", [0, 0, 0])
+        try:
+            background = (int(matte[0]), int(matte[1]), int(matte[2]))
+        except (TypeError, ValueError, IndexError):
+            background = (0, 0, 0)
+
+        try:
+            player.load(video_path, fit_mode=resolved_fit, background=background)
+        except Exception:
+            logger.exception("Embedded player could not load %s — skipping", video_path)
+            if self._video_last_frame_tex is not None:
+                self._unload_texture(self._video_last_frame_tex)
+                self._video_last_frame_tex = None
+            self._advance()
+            return
+
+        self._video_state = _VIDEO_WAITING
+        self._video_embedded = True
+        self._video_proc = None
+        self._video_player = player
+        self._video_launch_at = time.monotonic()
+        self._video_item = item
+        self._video_path = video_path
+        self._video_vw = vw
+        self._video_vh = vh
+        self._video_duration = duration
+        self._video_paused = False
+        self._video_last_frame_loaded = False
+        self._video_swap_at = 0.0
+        logger.debug(
+            "Video state machine: WAITING (embedded, duration=%.1f, fit=%s)",
+            duration,
+            resolved_fit,
+        )
+
+    def shutdown_video(self) -> None:
+        """Stop playback and free the embedded player (GL context current)."""
+        self._video_stop()
+        player = self._embedded_player
+        self._embedded_player = None
+        if player is not None:
+            try:
+                player.close()
+            except Exception:
+                logger.warning("Failed to close the embedded player", exc_info=True)
+
     def _video_tick(self) -> None:
         """Drive the video playback state machine — called once per frame.
 
@@ -253,6 +441,19 @@ class VideoStateMachineMixin(BaseEngineState):
         so the render loop stays responsive.
         """
         now = time.monotonic()
+
+        # --- Embedded player: failure / end of file ---------------------
+        if self._video_embedded:
+            player = self._video_player
+            if player is None or player.failed:
+                logger.warning("Embedded player could not play %s — skipping", self._video_path)
+                self._video_stop()
+                self._advance()
+                return
+            if player.finished and not self._video_paused:
+                logger.debug("Embedded playback finished: %s", self._video_path)
+                self._video_finish()
+                return
 
         # --- Check for VLC crash / early exit ---------------------------
         if self._video_proc is not None and not self._video_paused:
@@ -266,7 +467,12 @@ class VideoStateMachineMixin(BaseEngineState):
         if self._video_state == _VIDEO_WAITING:
             # --- Phase 0: Waiting for VLC to confirm playback started ---
             player = getattr(self, "_video_player", None)
-            started = player is not None and player.is_playing
+            if player is None:
+                started = False
+            elif self._video_embedded:
+                started = bool(player.started)
+            else:
+                started = bool(player.is_playing)
             waited = now - self._video_launch_at
             if started:
                 # Swap the last frame at 50% of video playtime — early
@@ -438,6 +644,16 @@ class VideoStateMachineMixin(BaseEngineState):
             self._unload_texture(self._video_last_frame_tex)
             self._video_last_frame_tex = None
 
+        if self._video_embedded and self._video_player is not None:
+            # The last frame is already in the active slot; release the
+            # decoder now that the identical still is on screen.
+            try:
+                self._video_player.stop()
+            except Exception:
+                logger.debug("Embedded player stop failed", exc_info=True)
+            self._video_player = None
+        self._video_embedded = False
+
         self._video_state = _VIDEO_IDLE
         self._video_proc = None
         self._video_item = None
@@ -499,6 +715,14 @@ class VideoStateMachineMixin(BaseEngineState):
                 # render loop must survive that, not unwind.
                 logger.warning("VLC did not exit cleanly (pid=%d)", pid, exc_info=True)
             logger.info("VLC stopped (pid=%d)", pid)
+
+        if self._video_embedded and self._video_player is not None:
+            try:
+                self._video_player.stop()
+            except Exception:
+                logger.debug("Embedded player stop failed", exc_info=True)
+            self._video_player = None
+        self._video_embedded = False
 
         self._video_state = _VIDEO_IDLE
         self._video_proc = None

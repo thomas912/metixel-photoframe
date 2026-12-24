@@ -826,7 +826,7 @@
                     </div>
                     <div id="cfg-video-rotation-warning" class="hidden flex items-center gap-2 mt-1 text-[0.72rem] leading-snug text-text-muted">
                         <span class="material-symbols-outlined" style="font-size:1em;color:#f0a030;vertical-align:middle">warning</span>
-                        <span>Videos cannot play in portrait mode (90°/270°). Set the rotation to 0° or 180° to enable video playback.</span>
+                        <span>The VLC player cannot show video at 90°/270° rotation. Choose the Built-in (mpv) player, or set the rotation to 0° or 180°.</span>
                     </div>
 
                     <div class="setting-row">
@@ -841,9 +841,19 @@
                         </div>
                     </div>
 
-                    <select id="cfg-video-player-backend" class="hidden">
-                        <option value="auto">Auto (VLC preferred)</option>
-                    </select>
+                    <div class="setting-row">
+                        <div class="setting-label">
+                            <span class="text-[0.85rem] font-medium text-text-secondary">Video Player</span>
+                            <span class="text-[0.72rem] text-text-muted leading-snug">Built-in draws video inside the slideshow and works at any rotation; falls back to VLC if libmpv is not installed</span>
+                        </div>
+                        <div class="setting-control">
+                            <select id="cfg-video-player-backend" class="select-premium">
+                                <option value="auto">Auto (built-in, else VLC)</option>
+                                <option value="mpv">Built-in (mpv)</option>
+                                <option value="vlc">VLC</option>
+                            </select>
+                        </div>
+                    </div>
 
                     <div class="mt-5 pt-3 border-t border-border/60 flex justify-end">
                         <button id="btn-save-video" class="btn--primary">Save Video Settings</button>
@@ -1769,6 +1779,6 @@
     </div>
 
     <script src="https://cdn.jsdelivr.net/npm/list.js@2.3.1/dist/list.min.js"></script>
-    <script type="module" src="/static/js/main.js?v=83"></script>
+    <script type="module" src="/static/js/main.js?v=84"></script>
 </body>
 </html>

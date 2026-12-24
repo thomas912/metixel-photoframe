@@ -52,6 +52,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "refresh_rate": 0,  # 0 = auto/native; otherwise Hz (e.g. 60, 50, 30)
         "rotation": 0,  # screen rotation in degrees clockwise: 0, 90, 180, 270
         "hide_cursor": True,
+        # Only draw frames when the picture changes (transitions, video,
+        # animations); otherwise keep the last frame on screen.  Cuts GPU
+        # load and heat on still slides.  False = draw every frame.
+        "redraw_on_change": True,
+        # Safety redraw interval while idle, in seconds (0 = never).
+        "idle_refresh_seconds": 1.0,
         "schedule_enabled": False,
         "schedule_on_time": "07:00",
         "schedule_off_time": "22:00",
@@ -75,13 +81,20 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "video": {
         "playback_enabled": True,
-        "player_backend": "auto",  # auto, vlc
+        # auto = embedded libmpv player when available (draws video in-scene,
+        # works at every rotation), else VLC.  mpv = embedded only (falls
+        # back to VLC if libmpv is missing).  vlc = always the VLC subprocess.
+        "player_backend": "auto",
+        "mpv_hwdec": "auto-safe",  # mpv --hwdec (e.g. auto-safe, drm, v4l2m2m-copy, no)
+        "mpv_profile": "fast",  # mpv --profile; empty = mpv defaults
         "max_duration_seconds": 0,  # 0 = unlimited
         "transcoding_enabled": True,
         "transcoding_profile": "",  # pi2, pi3, pi4, pi5, custom — empty = auto-detect
         "keep_audio": False,  # True = preserve audio track, False = strip audio
         "transcode_max_width": 0,  # 0 = use profile limit; overridden by profile/custom
         "transcode_max_height": 0,
+        # Cap board profiles (Pi 4/5 allow 4K) to the panel's long side.
+        "transcode_cap_to_screen": True,
         "transcode_quality": 23,  # CRF value (lower = better, 18-28 typical)
         "transcode_use_software_encoder": True,  # libx264; False = try hardware first
         "transcode_timeout_seconds": 7200,  # max time per transcode (2 hours)

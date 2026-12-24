@@ -12,12 +12,16 @@ directly.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import importlib.util
+import logging
+import threading
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from metixel.shared.ddcutil_adapter import DdcutilAdapter
 from metixel.shared.ports import (
     CecController,
+    EmbeddedVideoPlayer,
     HttpGateway,
     HttpResponse,
     IrSocket,
@@ -30,7 +34,12 @@ __all__ = [
     "LibCecAdapter",
     "LircSocketAdapter",
     "DdcutilAdapter",
+    "LibMpvVideoPlayer",
+    "create_libmpv_player",
+    "libmpv_available",
 ]
+
+logger = logging.getLogger(__name__)
 
 
 class RequestsHttpGateway(HttpGateway):
@@ -173,3 +182,199 @@ class LircSocketAdapter(IrSocket):
 
     def close(self) -> None:
         self._sock.close()
+
+
+# ── Embedded video: libmpv render API ───────────────────────────────────────
+
+
+def _hex_color(rgb: tuple[int, int, int]) -> str:
+    r, g, b = (max(0, min(255, int(c))) for c in rgb)
+    return f"#{r:02X}{g:02X}{b:02X}"
+
+
+def libmpv_available() -> bool:
+    """Cheap check that python-mpv and libmpv are installed.
+
+    Does not create a player (that needs a current GL context); used to
+    decide up front whether rotated-screen video can be offered at all.
+    """
+    if importlib.util.find_spec("mpv") is None:
+        return False
+    import ctypes.util
+
+    return ctypes.util.find_library("mpv") is not None
+
+
+class LibMpvVideoPlayer(EmbeddedVideoPlayer):
+    """Adapts libmpv's render API to :class:`EmbeddedVideoPlayer`.
+
+    mpv decodes (using the Pi's hardware decoders where its ``hwdec``
+    setting allows) and draws each frame into the frontend's framebuffer.
+    One instance is created per frontend and reused for every video.
+    Audio is disabled, matching the VLC player.
+    """
+
+    def __init__(
+        self,
+        get_proc_address: Callable[[bytes], int],
+        *,
+        hwdec: str = "auto-safe",
+        profile: str = "fast",
+    ) -> None:
+        import mpv  # deferred: python-mpv loads libmpv on import
+
+        options: dict[str, Any] = {
+            "vo": "libmpv",
+            "audio": "no",
+            "keep_open": "yes",  # hold the last frame at end of file
+            "idle": "yes",
+            "osc": "no",
+            "input_default_bindings": False,
+            "input_vo_keyboard": False,
+            "hwdec": hwdec or "no",
+        }
+        if profile:
+            options["profile"] = profile
+        try:
+            self._mpv = mpv.MPV(**options)
+        except Exception:
+            # An unknown profile name (older mpv) must not cost us video.
+            options.pop("profile", None)
+            self._mpv = mpv.MPV(**options)
+
+        self._lock = threading.Lock()
+        self._eof = False
+        self._failed = False
+        self._frame_ready = False
+        self._frame_pending = False
+        self._loaded = False
+        self._mpv.observe_property("eof-reached", self._on_eof)
+
+        @self._mpv.event_callback("end-file")
+        def _on_end_file(event: Any) -> None:
+            reason = getattr(getattr(event, "data", None), "reason", None)
+            # MPV_END_FILE_REASON_ERROR == 4
+            if reason == 4 or str(reason).lower().endswith("error"):
+                with self._lock:
+                    self._failed = True
+                    self._eof = True
+
+        self._end_file_cb = _on_end_file
+        # Keep a reference: mpv calls back into this ctypes thunk.
+        self._proc_fn = mpv.MpvGlGetProcAddressFn(lambda _ctx, name: get_proc_address(name))
+        self._ctx = mpv.MpvRenderContext(
+            self._mpv,
+            "opengl",
+            opengl_init_params={"get_proc_address": self._proc_fn},
+        )
+        logger.info(
+            "libmpv embedded player ready (mpv %s, hwdec=%s, profile=%s)",
+            getattr(self._mpv, "mpv_version", "?"),
+            options["hwdec"],
+            options.get("profile", "default"),
+        )
+
+    def _on_eof(self, _name: str, value: Any) -> None:
+        if value:
+            with self._lock:
+                self._eof = True
+
+    def _set_option(self, names: tuple[str, ...], value: Any) -> None:
+        """Set the first option name this mpv version knows."""
+        for name in names:
+            try:
+                self._mpv[name] = value
+                return
+            except Exception:
+                continue
+
+    def load(self, path: str, *, fit_mode: str, background: tuple[int, int, int]) -> None:
+        # "cover" crops to fill (panscan), "fill" stretches, "contain" letterboxes.
+        self._mpv["panscan"] = 1.0 if fit_mode == "cover" else 0.0
+        self._mpv["keepaspect"] = fit_mode != "fill"
+        # mpv >= 0.38 calls the colour option background-color.
+        self._set_option(("background-color", "background"), _hex_color(background))
+        with self._lock:
+            self._eof = False
+            self._failed = False
+            self._frame_ready = False
+            self._frame_pending = False
+        self._mpv["pause"] = False
+        self._mpv.command("loadfile", path, "replace")
+        self._loaded = True
+
+    def render(self, width: int, height: int, fbo: int = 0) -> bool:
+        if not self._loaded:
+            return False
+        if self._ctx.update():
+            self._frame_pending = True
+        if not self._frame_ready:
+            # mpv also flags redraws before any video frame exists (it would
+            # paint only the background colour).  Wait until a frame is
+            # pending AND playback has a position, so the still frame stays
+            # up until real video replaces it.
+            if not self._frame_pending:
+                return False
+            try:
+                position = self._mpv.time_pos
+            except Exception:
+                position = None
+            if position is None:
+                return False
+            self._frame_ready = True
+        self._frame_pending = False
+        self._ctx.render(
+            opengl_fbo={"fbo": fbo, "w": width, "h": height},
+            flip_y=(fbo == 0),
+        )
+        return True
+
+    @property
+    def started(self) -> bool:
+        return self._frame_ready
+
+    @property
+    def finished(self) -> bool:
+        with self._lock:
+            return self._eof
+
+    @property
+    def failed(self) -> bool:
+        with self._lock:
+            return self._failed
+
+    def set_paused(self, paused: bool) -> None:
+        self._mpv["pause"] = bool(paused)
+
+    def stop(self) -> None:
+        self._loaded = False
+        self._frame_ready = False
+        self._frame_pending = False
+        try:
+            self._mpv.command("stop")
+        except Exception:
+            logger.debug("mpv stop failed", exc_info=True)
+
+    def close(self) -> None:
+        self._loaded = False
+        try:
+            self._ctx.free()
+        finally:
+            self._mpv.terminate()
+
+
+def create_libmpv_player(
+    get_proc_address: Callable[[bytes], int],
+    *,
+    hwdec: str = "auto-safe",
+    profile: str = "fast",
+) -> EmbeddedVideoPlayer | None:
+    """Create a :class:`LibMpvVideoPlayer`, or None if libmpv is unusable."""
+    if not libmpv_available():
+        logger.info("libmpv not installed — embedded video unavailable")
+        return None
+    try:
+        return LibMpvVideoPlayer(get_proc_address, hwdec=hwdec, profile=profile)
+    except Exception:
+        logger.warning("Could not create the libmpv player", exc_info=True)
+        return None

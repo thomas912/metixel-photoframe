@@ -15,6 +15,10 @@ from metixel.shared.models import MediaType
 
 logger = logging.getLogger(__name__)
 
+#: Start drawing continuously this long before a transition is due, so the
+#: first transition frame is never delayed by an idle tick.
+_TRANSITION_LEAD_S = 0.25
+
 # SIGSTOP/SIGCONT are Unix-only — Windows builds fall back to no-op.
 _SIGSTOP: int | None = getattr(signal, "SIGSTOP", None)
 _SIGCONT: int | None = getattr(signal, "SIGCONT", None)
@@ -206,7 +210,19 @@ class SlideshowSchedulerMixin(BaseEngineState):
         so playback freezes in place.
         """
         self._paused = True
-        if self._vlc_running() and not self._video_paused and self._video_proc is not None:
+        if (
+            self._video_embedded
+            and self._video_state != _VIDEO_IDLE
+            and not self._video_paused
+            and self._video_player is not None
+        ):
+            try:
+                self._video_player.set_paused(True)
+                self._video_paused = True
+                logger.info("Embedded video paused")
+            except Exception:
+                logger.warning("Failed to pause embedded video", exc_info=True)
+        elif self._vlc_running() and not self._video_paused and self._video_proc is not None:
             try:
                 if _SIGSTOP is not None:
                     os.kill(self._video_proc.pid, _SIGSTOP)
@@ -223,7 +239,22 @@ class SlideshowSchedulerMixin(BaseEngineState):
         and the slide timer is reset.
         """
         self._paused = False
-        if self._video_paused and self._video_state != _VIDEO_IDLE and self._video_proc is not None:
+        if (
+            self._video_paused
+            and self._video_embedded
+            and self._video_state != _VIDEO_IDLE
+            and self._video_player is not None
+        ):
+            try:
+                self._video_player.set_paused(False)
+                logger.info("Embedded video resumed")
+            except Exception:
+                logger.warning("Failed to resume embedded video", exc_info=True)
+            finally:
+                self._video_paused = False
+        elif (
+            self._video_paused and self._video_state != _VIDEO_IDLE and self._video_proc is not None
+        ):
             try:
                 if _SIGCONT is not None:
                     os.kill(self._video_proc.pid, _SIGCONT)
@@ -237,6 +268,46 @@ class SlideshowSchedulerMixin(BaseEngineState):
         self._item_start_time = time.monotonic()
         self._write_current_media()
 
+    # -- Redraw-on-change support -------------------------------------------
+
+    def needs_continuous_redraw(self) -> bool:
+        """True while the picture changes every frame.
+
+        That is during a transition (and just before one is due), and while
+        an embedded video is playing.  A still slide, a paused slideshow and
+        VLC playback (VLC's own window covers a static frame) need no frames
+        between changes, which the renderer detects via
+        :meth:`scene_signature`.
+        """
+        if not self._queue or self._current_idx < 0:
+            return False
+        if self._video_state != _VIDEO_IDLE:
+            return bool(self._video_embedded)
+        if self._paused:
+            return False
+        item = self._queue[self._current_idx]
+        elapsed = time.monotonic() - self._item_start_time
+        return elapsed >= self._get_item_duration(item) - _TRANSITION_LEAD_S
+
+    def scene_signature(self) -> tuple[object, ...]:
+        """Identity of everything a still frame depends on.
+
+        When this differs from the signature of the last drawn frame, the
+        renderer draws a new one even if nothing is animating.
+        """
+        matte = self._config.slideshow.get("matte_color", [0, 0, 0])
+        return (
+            self._current_idx,
+            len(self._queue),
+            self._active,
+            id(self._tex[self._active]),
+            id(self._tex_item[self._active]),
+            self._paused,
+            self._video_state,
+            self._fit_mode_cache,
+            tuple(matte) if isinstance(matte, (list, tuple)) else matte,
+        )
+
     def render(self) -> None:
         if not self._queue or self._current_idx < 0:
             return
@@ -249,9 +320,18 @@ class SlideshowSchedulerMixin(BaseEngineState):
         if self._video_state != _VIDEO_IDLE:
             self._video_tick()
             # Still render the underlying frame (first/last frame of
-            # video) at full opacity — VLC's window covers it.
+            # video) at full opacity — VLC's window covers it, or the
+            # embedded player draws over it once its first frame is ready.
+            if not self._queue or self._current_idx < 0:
+                return
             current_item = self._queue[self._current_idx]
             self._render_item(current_item, 1.0)
+            if (
+                self._video_embedded
+                and self._video_state != _VIDEO_IDLE
+                and self._video_player is not None
+            ):
+                self._backend.draw_embedded_video(self._video_player)
             return
 
         current_item = self._queue[self._current_idx]
